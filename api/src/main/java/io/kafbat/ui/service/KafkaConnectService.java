@@ -37,6 +37,7 @@ import java.util.Optional;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.openapitools.jackson.nullable.JsonNullable;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
@@ -47,6 +48,8 @@ import reactor.util.function.Tuples;
 @Service
 @Slf4j
 public class KafkaConnectService {
+  private static final int MAX_LOGGED_ERROR_BODY_LENGTH = 500;
+
   private final KafkaConnectMapper kafkaConnectMapper;
   private final KafkaConfigSanitizer kafkaConfigSanitizer;
   private final ClustersProperties clustersProperties;
@@ -191,10 +194,30 @@ public class KafkaConnectService {
         );
   }
 
-  // returns empty flux if there was an error communicating with Connect
+  // returns empty result if there was an error communicating with Connect
   public Mono<Map<String, ExpandedConnector>> getConnectorsWithErrorsSuppress(
       KafkaCluster cluster, String connectName) {
-    return getConnectors(cluster, connectName).onErrorComplete();
+    return getConnectors(cluster, connectName)
+        .onErrorResume(th -> {
+          logConnectorsFetchFailure(connectName, th);
+          return Mono.empty();
+        });
+  }
+
+  // The error is suppressed so that one unavailable Connect cluster does not fail the whole
+  // listing, but it must not disappear silently: an empty result is otherwise indistinguishable
+  // from a Connect cluster that genuinely has no connectors. A reachable cluster can fail here too
+  // - Connect answers the expanded listing with a 500 when any registered connector's plugin class
+  // cannot be resolved - and the response body is what identifies the offending connector, so it
+  // is logged alongside the status.
+  private void logConnectorsFetchFailure(String connectName, Throwable th) {
+    if (th instanceof WebClientResponseException e) {
+      log.warn("Failed to get connectors of connect cluster '{}': {} {}. Response body: {}",
+          connectName, e.getStatusCode().value(), e.getStatusText(),
+          StringUtils.abbreviate(e.getResponseBodyAsString(), MAX_LOGGED_ERROR_BODY_LENGTH));
+    } else {
+      log.warn("Failed to get connectors of connect cluster '{}'", connectName, th);
+    }
   }
 
   public Mono<ConnectorDTO> createConnector(KafkaCluster cluster, String connectName,
